@@ -1,3 +1,11 @@
+# DuckDBGRanges 1.1.1
+
+## Bug fixes
+
+- `dimtbls<-` on a `DuckDBGRanges` and a `DuckDBGRangesList` returns the object
+  that was given, with the new tables, as the documentation says. It returned
+  the underlying `DuckDBDataFrame`.
+
 # DuckDBGRanges 0.99.14
 
 ## Changes

@@ -292,7 +292,9 @@ setMethod("dimtbls", "DuckDBGRanges", function(x, drop = TRUE) {
 
 #' @export
 #' @importFrom DuckDBDataFrame dimtbls<-
-setReplaceMethod("dimtbls", "DuckDBGRanges", function(x, value) callGeneric(x@frame, value))
+setReplaceMethod("dimtbls", "DuckDBGRanges", function(x, value) {
+    replaceSlots(x, frame = callGeneric(x@frame, value), check = FALSE)
+})
 
 #' @export
 setMethod("length", "DuckDBGRanges", function(x) nrow(x@frame))

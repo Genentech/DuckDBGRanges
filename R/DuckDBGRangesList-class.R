@@ -285,7 +285,9 @@ setMethod("dimtbls", "DuckDBGRangesList", function(x, drop = TRUE) {
 })
 
 #' @export
-setReplaceMethod("dimtbls", "DuckDBGRangesList", function(x, value) callGeneric(x@frame, value))
+setReplaceMethod("dimtbls", "DuckDBGRangesList", function(x, value) {
+    replaceSlots(x, frame = callGeneric(x@frame, value), check = FALSE)
+})
 
 #' @export
 setMethod("length", "DuckDBGRangesList", function(x) nrow(x@frame))

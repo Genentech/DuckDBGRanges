@@ -1,6 +1,6 @@
 Package: DuckDBGRanges
-Version: 1.1.1
-Date: 2026-12-03
+Version: 1.1.2
+Date: 2026-12-12
 Title: DuckDB-Backed GenomicRanges Implementation
 Description:
     Provides DuckDB-backed implementations of GenomicRanges data structures
@@ -57,4 +57,4 @@ Collate:
     'DuckDBGRanges-utils.R'
     'DuckDBGRangesList-class.R'
     'DuckDBGRangesList-utils.R'
-Config/roxygen2/version: 8.1.1
+Config/roxygen2/version: 8.1.2

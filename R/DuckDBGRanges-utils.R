@@ -619,6 +619,18 @@ function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
 
 # Build a DuckDBGRanges from a dplyr connection with standard GRanges columns
 # 
+#' @importFrom DuckDBDataFrame tblconn
+#' @importFrom dplyr filter select
+.drop_empty_ranges <- function(x) {
+    if (length(x) == 0L) {
+        return(x)
+    }
+    conn <- select(tblconn(x@frame),
+                   !!!lapply(c("seqnames", "start", "end", "width", "strand"), as.name))
+    conn <- filter(conn, !!!list(call(">", as.name("width"), 0L)))
+    .build_DuckDBGRanges(conn, seqinfo(x))
+}
+
 # This helper consolidates the common pattern of creating a new DuckDBGRanges
 # from a dplyr connection that already has seqnames, start, end, width, strand.
 # It adds the row_number keycol with proper window ordering and creates all
@@ -2947,6 +2959,7 @@ function(x, start = 1L, end = seqlengths(x), ignore.strand = FALSE)
     if (!isTRUEorFALSE(ignore.strand))
         stop("'ignore.strand' must be TRUE or FALSE")
 
+    x <- .drop_empty_ranges(x)
     x_seqlevels <- seqlevels(x)
     x_seqlengths <- seqlengths(x)
 
@@ -3527,9 +3540,9 @@ function(x, y, ignore.strand = FALSE)
     # - Intersections from different y ranges can't overlap (bounded by non-overlapping y ranges)
     # - The only potential duplicates are exact coordinate matches, handled by distinct()
 
-    # First reduce both inputs
-    x_reduced <- reduce(x, ignore.strand = ignore.strand)
-    y_reduced <- reduce(y, ignore.strand = ignore.strand)
+    # First reduce both inputs, without their ranges of no width
+    x_reduced <- reduce(.drop_empty_ranges(x), ignore.strand = ignore.strand)
+    y_reduced <- reduce(.drop_empty_ranges(y), ignore.strand = ignore.strand)
 
     if (length(x_reduced) == 0L || length(y_reduced) == 0L) {
         return(x_reduced[integer(0)])  # Return empty
@@ -3667,8 +3680,8 @@ function(x, y, ignore.strand = FALSE)
     # 3. Compute gaps: [x_start, first_y_start-1], [y_end+1, next_y_start-1], [last_y_end+1, x_end]
     # 4. Clip these to x bounds
 
-    x_reduced <- reduce(x, ignore.strand = ignore.strand)
-    y_reduced <- reduce(y, ignore.strand = ignore.strand)
+    x_reduced <- reduce(.drop_empty_ranges(x), ignore.strand = ignore.strand)
+    y_reduced <- reduce(.drop_empty_ranges(y), ignore.strand = ignore.strand)
 
     if (length(x_reduced) == 0L) {
         return(x_reduced)

@@ -103,6 +103,29 @@ gr_ddb <- DuckDBGRanges(gr_path,
 gr_ddb
 ```
 
+## The contract for coordinates, strands and sequences
+
+- **Coordinates** are integers of any sign. A range with `end = start - 1` has width 0
+  and is empty. The set operations `intersect()`, `setdiff()` and `gaps()` leave the
+  empty ranges of their arguments out, as `GenomicRanges` does: an empty range is not
+  in an intersection and does not cut a range or a gap. `reduce()`, `union()` and
+  `disjoin()` agree with `GenomicRanges` on them already. `setdiff()` clips its result
+  to 1 and to the length of each sequence where that is known.
+- **Strands** are `"+"`, `"-"` and `"*"`, and a missing strand is `"*"`. Any other value,
+  such as the `"."` that some Python tools write for no strand, is a strand of its own:
+  a range with it does not overlap a `"+"` or a `"-"` range, and a conversion to a
+  `GRanges` is refused. Map such a value to `"*"` before the ranges are read. Ranges that come
+  from a 0-based, half-open interval, as in `pyranges`, are `start = Start + 1` and
+  `end = End`.
+- **Sequence information** is `seqinfo`, as for a `GRanges`: the names in the order of
+  the levels, with the length, whether it is circular and the genome of each. When the
+  constructor is not given one it takes the names that the data use, in the order of
+  their bytes (so `chr1`, `chr10`, `chr2`, ... in every locale) and no lengths. An
+  order that is not that one, a level that no range uses, and the lengths, the
+  circularity and the genome all have to be given, or be read from a package that
+  records them (`BiocDuckDB::readParquet()` does). The order matters: ranges sort by
+  the level of their sequence, so `order()` follows it.
+
 # From range operations to SQL
 
 The performance story rests on one idea: rather than materialize the ranges and

@@ -1,3 +1,23 @@
+# DuckDBGRanges 1.1.2
+
+## Behavior changes
+
+- `intersect()`, `setdiff()` and `gaps()` leave out the ranges of no width (`end = start - 1`)
+  of their arguments, as `GenomicRanges` does. An empty range in `y` of `intersect()` was in
+  the result, and one in `y` of `setdiff()`, or in `x` of `gaps()`, cut a range or a gap in
+  two. `reduce()`, `union()` and `disjoin()` agreed with `GenomicRanges` already.
+- The levels that the constructor derives from the data when it is given no `seqinfo` are in
+  the order of the bytes of the names, as DuckDB and Python order them. They were in the
+  order of the locale, which puts `chr_random` before `chr1` in en_US and after `chrX` in C,
+  so the same file had two orders of its levels, and ranges sort by level.
+
+## Documentation
+
+- The design vignette has a section on the contract for coordinates, strands and
+  sequence information: a range of no width, what the set operations do with it, the strand
+  values (a `"."` is a strand of its own, and `"*"` is what is meant), the mapping from a
+  0-based, half-open interval, and what `seqinfo` is and where it comes from.
+
 # DuckDBGRanges 1.1.1
 
 ## Bug fixes

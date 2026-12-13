@@ -482,7 +482,8 @@ function(conn, seqnames, start = NULL, end = NULL, width = NULL, strand = NULL,
     seqinfo <- .normarg_seqinfo2(seqinfo, seqlengths)
     if (is.null(seqinfo)) {
         conn <- tblconn(frame, select = FALSE)
-        seqinfo <- Seqinfo(sort(pull(distinct(select(conn, !!!as.list(seqnames))))))
+        seqlevels <- pull(distinct(select(conn, !!!as.list(seqnames))))
+        seqinfo <- Seqinfo(sort(seqlevels, method = "radix"))
     } else {
         seqinfo <- .normarg_seqinfo1(seqinfo)
     }

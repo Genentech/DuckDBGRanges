@@ -151,8 +151,11 @@
 #'   }
 #'   \item{\code{nearest(x, subject, select=c("arbitrary", "all"), ignore.strand=FALSE)}:}{
 #'     For each range in x, find the index of the nearest range in subject.
-#'     Distance is 0 for overlapping ranges. For ties, one match is selected
-#'     arbitrarily (minimum index). Returns an integer vector or Hits object.
+#'     Distance is 0 for ranges that overlap or touch. Like
+#'     \code{GenomicRanges}, when the nearest range on each side of x is as near
+#'     as the other, \code{select="all"} returns only the one that
+#'     \code{precede} finds, and \code{select="arbitrary"} one of ties.
+#'     Returns an integer vector or Hits object.
 #'     When \code{subject} is omitted (\code{nearest(x)}), each range's nearest
 #'     neighbour is found among the \emph{other} ranges of x -- a range is never
 #'     its own nearest neighbour -- matching base GenomicRanges' \code{drop.self}.
@@ -3903,60 +3906,6 @@ function(x, y, ignore.strand = FALSE)
     joined
 }
 
-# Helper function for nearest neighbor methods (precede, follow, nearest, distanceToNearest)
-# Consolidates common setup: connection handling, subject renaming, joining
-#
-# @param x DuckDBGRanges query object
-# @param subject DuckDBGRanges subject object
-# @param ignore.strand Whether to ignore strand
-# @return List with: joined (connection), n_x (length of x), n_subj (length of subject)
-#' @importFrom DuckDBDataFrame tblconn
-.setup_nearest_neighbor_join <- function(x, subject, ignore.strand) {
-    # Get connections and database connection
-    x_frame <- x@frame
-    x_conn <- tblconn(x_frame)
-    db_conn <- dbconn(x_frame)
-    
-    subj_frame <- subject@frame
-    subj_conn <- tblconn(subj_frame)
-    
-    # Add keycol-based indices for proper row ordering
-    x_conn <- .add_keycol_indices(x_conn, x_frame, db_conn, "x_idx", "x")
-    subj_conn <- .add_keycol_indices(subj_conn, subj_frame, db_conn, "subj_idx", "subj")
-    
-    # Rename subject columns to avoid conflicts
-    subj_rename <- list(
-        subj_seqnames = as.name("seqnames"),
-        subj_start = as.name("start"),
-        subj_end = as.name("end"),
-        subj_strand = as.name("strand")
-    )
-    subj_conn <- mutate(subj_conn, !!!subj_rename)
-    subj_select <- lapply(c("subj_idx", "subj_seqnames", "subj_start", "subj_end", "subj_strand"), as.name)
-    subj_conn <- select(subj_conn, !!!subj_select)
-    
-    # Join on seqnames only, then (unless ignore.strand) apply a strand
-    # COMPATIBILITY filter rather than an equi-join on strand. Base
-    # GenomicRanges treats '*' as matching any strand, so '+' pairs with {+,*},
-    # '-' with {-,*}, and '*' with all -- an equi-join on strand would silently
-    # drop every '*' pair. Joining on seqnames alone also keeps 'subj_strand' as
-    # a column, which precede()/follow() need to choose the transcription
-    # direction per row.
-    joined <- left_join(x_conn, subj_conn,
-                        by = c("seqnames" = "subj_seqnames"),
-                        suffix = c("", "_y"))
-    if (!ignore.strand) {
-        joined <- filter(joined, !!!list(
-            call("|",
-                 call("|",
-                      call("==", as.name("strand"), "*"),
-                      call("==", as.name("subj_strand"), "*")),
-                 call("==", as.name("strand"), as.name("subj_strand")))))
-    }
-
-    list(joined = joined, n_x = length(x), n_subj = length(subject))
-}
-
 # Helper to return empty results for nearest neighbor methods
 #' @importFrom S4Vectors Hits
 .empty_nearest_result <- function(n_x, n_subj, select, select_all_value) {
@@ -3969,160 +3918,218 @@ function(x, y, ignore.strand = FALSE)
     return(rep(NA_integer_, n_x))
 }
 
-# Helper to build result for nearest neighbor methods with single selection
-.build_nearest_single_result <- function(result_df, n_x) {
-    out <- rep(NA_integer_, n_x)
-    if (nrow(result_df) > 0) {
-        out[as.integer(result_df$x_idx)] <- as.integer(result_df$subj_idx)
+### The engine of precede(), follow(), nearest() and distanceToNearest().
+###
+### The nearest subjects of a range are found without joining every range to
+### every subject. They are found in three steps, each a join that DuckDB runs
+### in sorted order:
+###
+###   1. nearest() only: the subjects that overlap or touch the range (gap 0), by
+###      an inequality join (s.start <= x.end + 1 AND s.end >= x.start - 1). A
+###      range that has some is done.
+###   2. For the others, the subject that starts nearest after the range ends
+###      (to its right) and the one that ends nearest before it starts (to its
+###      left), by an ASOF join for each side, separately for each strand that
+###      the range is compatible with. The smaller gap wins.
+###   3. The subjects that tie at the winning start (right) or end (left), by an
+###      equality join.
+###
+### Strands: '+' pairs with '+' and '*', '-' with '-' and '*', and '*' with all,
+### unless ignore.strand. precede() and follow() are directional: the side that
+### counts is given by the strand of the query range, or for a '*' query by that
+### of the subject ('-' counts to the left for precede()), and with
+### ignore.strand everything counts as '+'.
+
+# The compatible strand pairs (strand of x, strand of the subject) and, for
+# precede(), the side on which the subject counts: R, it starts after x ends;
+# L, it ends before x starts. follow() takes the other side.
+.strand_probes <- function(ignore.strand) {
+    if (ignore.strand) {
+        return(data.frame(xstr = NA_character_, sk = "", dir = "R",
+                          stringsAsFactors = FALSE))
     }
+    data.frame(xstr = c("+", "+", "-", "-", "*", "*", "*"),
+               sk   = c("+", "*", "-", "*", "+", "*", "-"),
+               dir  = c("R", "R", "L", "L", "R", "R", "L"),
+               stringsAsFactors = FALSE)
+}
+
+#' @importFrom DBI dbQuoteString
+.values_sql <- function(df, con) {
+    lit <- function(v) if (is.na(v)) "NULL::VARCHAR" else
+        as.character(dbQuoteString(con, v))
+    rows <- vapply(seq_len(nrow(df)), function(i)
+        paste0("(", paste(vapply(df[i, ], lit, ""), collapse = ", "), ")"), "")
+    paste(rows, collapse = ", ")
+}
+
+# The nearest subjects of each range of 'x', as a data frame of x_idx, subj_idx
+# and distance (nearest(): the gap between the ranges, 0 when they overlap or
+# touch; precede() and follow(): the positions from the end of x to the start
+# of the subject, or the reverse). mode is "nearest", "precede" or "follow".
+# 'reduce' keeps one subject for each range: the "min" or the "max" index of
+# those at the smallest distance, or for nearest() "base", the choice that
+# GenomicRanges makes (see below); NULL keeps them all.
+#
+# nearest() follows GenomicRanges: a range with subjects that overlap or touch
+# it has those; the others have what precede() finds, or what follow() finds
+# when that is nearer, and where the two are as near as each other only what
+# precede() finds. Of arbitrary choices, it takes the first of precede() and
+# the last of follow(), and of those two, on a tie, the smaller index.
+#' @importFrom DBI dbGetQuery
+#' @importFrom DuckDBDataFrame dbconn tblconn
+#' @importFrom dbplyr sql_render
+.nearest_hits <- function(x, subject, mode, ignore.strand, drop.self = FALSE,
+                          reduce = NULL) {
+    x_frame <- x@frame
+    db_conn <- dbconn(x_frame)
+    x_conn <- .add_keycol_indices(tblconn(x_frame), x_frame, db_conn, "x_idx", "x")
+    s_frame <- subject@frame
+    s_conn <- .add_keycol_indices(tblconn(s_frame), s_frame, db_conn, "subj_idx", "subj")
+    x_sql <- as.character(sql_render(x_conn))
+    s_sql <- as.character(sql_render(s_conn))
+
+    probes <- .strand_probes(ignore.strand)
+    nearest <- identical(mode, "nearest")
+    if (identical(mode, "follow"))
+        probes$dir <- ifelse(probes$dir == "R", "L", "R")
+    sk <- if (ignore.strand) "''" else "strand"
+    compat <- if (ignore.strand) "TRUE" else
+        "(x.xstr = '*' OR s.sstr = '*' OR x.xstr = s.sstr)"
+    drop <- function(alias)
+        if (drop.self) sprintf(" AND s.si <> %s.x_idx", alias) else ""
+
+    step1 <- if (nearest) {
+        paste0("d0 AS (SELECT DISTINCT xp.x_idx, s.si, 0 AS distance FROM xp JOIN s ",
+               "ON s.sq = xp.sq AND s.sk = xp.sk AND s.ss <= xp.xe + 1 AND s.se >= xp.xs - 1",
+               " WHERE TRUE", drop("xp"), "),\n")
+    } else {
+        "d0 AS (SELECT NULL::BIGINT AS x_idx, NULL::BIGINT AS si, 0 AS distance WHERE FALSE),\n"
+    }
+    # a range of no width is its own candidate on its left; when it is also the
+    # only one, the next nearest are missing, and those few ranges are searched
+    # in full, which takes every subject at the smallest distance
+    fallback <- if (drop.self) paste0(
+        ",\nfb AS (SELECT x.x_idx, s.si, ",
+        "greatest(s.ss - x.xe - 1, x.xs - s.se - 1, 0) AS distance ",
+        "FROM x JOIN s ON x.sq = s.sq ",
+        "WHERE x.xe < x.xs AND x.x_idx NOT IN (SELECT x_idx FROM main) ",
+        "AND s.si <> x.x_idx AND ", compat, "),\n",
+        "fbh AS (SELECT x_idx, si, distance FROM (SELECT *, ",
+        "min(distance) OVER (PARTITION BY x_idx) AS m FROM fb) WHERE distance = m)") else ""
+    k <- if (nearest) 1L else 0L
+    # which of the sides of each candidate is precede()'s: for precede() and
+    # follow() only the side of the probe is looked at, and it is always it
+    sides <- function(side, cmp, col, gap) {
+        keep <- if (nearest) "TRUE" else sprintf("dir = '%s'", side)
+        sprintf(paste0("  SELECT xr.x_idx, xr.sq, xr.sk, '%s' AS d, (xr.dir = '%s') AS isp, ",
+                       "s.%s AS v, %s AS gap\n",
+                       "  FROM (SELECT * FROM xr WHERE %s) xr\n",
+                       "  ASOF LEFT JOIN s ON xr.sq = s.sq AND xr.sk = s.sk AND %s"),
+                side, side, col, gap, keep, cmp)
+    }
+    tie <- function(side, col)
+        paste0("SELECT w.x_idx, s.si, w.isp, w.gap, w.gap - ", k, " AS distance FROM win w JOIN s ",
+               "ON s.sq = w.sq AND s.sk = w.sk AND s.", col, " = w.v WHERE w.d = '", side, "'",
+               drop("w"))
+
+    # the winners of each kind (precede's and follow's) are chosen on their own,
+    # then by the rule of the comment above
+    choose <- paste0(
+        "sel AS (SELECT h.* FROM hb h JOIN (SELECT x_idx, ",
+        "min(gap) FILTER (WHERE isp) AS pg, min(gap) FILTER (WHERE NOT isp) AS fg ",
+        "FROM hb GROUP BY x_idx) m ON h.x_idx = m.x_idx ",
+        "WHERE (h.isp AND (m.fg IS NULL OR m.pg <= m.fg)) ",
+        "OR (NOT h.isp AND (m.pg IS NULL OR m.fg < m.pg))),\n")
+    base_pick <- paste0(
+        "SELECT x_idx, CASE WHEN p IS NULL THEN f WHEN f IS NULL THEN p ",
+        "WHEN pg = fg THEN least(p, f) WHEN pg < fg THEN p ELSE f END AS subj_idx, ",
+        "least(coalesce(pg, fg), coalesce(fg, pg)) - ", k, " AS distance FROM (",
+        "SELECT x_idx, min(si) FILTER (WHERE isp) AS p, max(si) FILTER (WHERE NOT isp) AS f, ",
+        "min(gap) FILTER (WHERE isp) AS pg, min(gap) FILTER (WHERE NOT isp) AS fg ",
+        "FROM hb GROUP BY x_idx)")
+
+    sql <- paste0(
+        "WITH x AS (SELECT x_idx, seqnames AS sq, \"start\" AS xs, \"end\" AS xe, ",
+        "strand AS xstr FROM (", x_sql, ")),\n",
+        "s AS (SELECT subj_idx AS si, seqnames AS sq, \"start\" AS ss, \"end\" AS se, ",
+        "strand AS sstr, ", sk, " AS sk FROM (", s_sql, ")),\n",
+        "p(xstr, sk, dir) AS (VALUES ", .values_sql(probes, db_conn), "),\n",
+        "xp AS (SELECT x.*, p.sk, p.dir FROM x JOIN p ON p.xstr IS NULL OR p.xstr = x.xstr),\n",
+        step1,
+        "xr AS (SELECT * FROM xp WHERE x_idx NOT IN (SELECT x_idx FROM d0)),\n",
+        "cand AS (\n",
+        sides("R", "xr.xe < s.ss", "ss", "s.ss - xr.xe"), "\n  UNION ALL\n",
+        sides("L", "xr.xs > s.se", "se", "xr.xs - s.se"), "),\n",
+        "best AS (SELECT x_idx, isp, min(gap) AS g FROM cand WHERE v IS NOT NULL GROUP BY x_idx, isp),\n",
+        "win AS (SELECT DISTINCT c.x_idx, c.sq, c.sk, c.d, c.isp, c.v, c.gap FROM cand c ",
+        "JOIN best b ON c.x_idx = b.x_idx AND c.isp = b.isp AND c.gap = b.g),\n",
+        "hb AS (", tie("R", "ss"), " UNION ALL ", tie("L", "se"), "),\n",
+        choose,
+        "main AS (SELECT x_idx, si, distance FROM d0 UNION SELECT x_idx, si, distance FROM sel)",
+        fallback, ",\n",
+        "final AS (SELECT * FROM main", if (drop.self) " UNION SELECT * FROM fbh" else "", ")\n",
+        switch(if (is.null(reduce)) "all" else reduce,
+               all = "SELECT DISTINCT x_idx, si AS subj_idx, distance FROM final ORDER BY x_idx, si",
+               min = paste("SELECT x_idx, min(si) AS subj_idx, min(distance) AS distance",
+                           "FROM final GROUP BY x_idx ORDER BY x_idx"),
+               max = paste("SELECT x_idx, max(si) AS subj_idx, min(distance) AS distance",
+                           "FROM final GROUP BY x_idx ORDER BY x_idx"),
+               base = paste0("SELECT x_idx, min(subj_idx) AS subj_idx, min(distance) AS distance FROM (",
+                             "SELECT x_idx, si AS subj_idx, distance FROM d0 ",
+                             "UNION ALL ", base_pick,
+                             if (drop.self) " UNION ALL SELECT x_idx, si, distance FROM fbh",
+                             ") GROUP BY x_idx ORDER BY x_idx")))
+    dbGetQuery(db_conn, sql)
+}
+
+# Results of the engine as the objects that the methods return
+.nearest_vector <- function(hits, n_x) {
+    out <- rep(NA_integer_, n_x)
+    if (nrow(hits) > 0L)
+        out[as.integer(hits$x_idx)] <- as.integer(hits$subj_idx)
     out
 }
 
-# Helper to build Hits result for nearest neighbor methods with "all" selection
 #' @importFrom S4Vectors Hits
-.build_nearest_hits_result <- function(result_df, n_x, n_subj) {
-    if (nrow(result_df) == 0) {
+.nearest_hits_object <- function(hits, n_x, n_subj) {
+    if (nrow(hits) == 0L)
         return(Hits(nLnode = n_x, nRnode = n_subj))
-    }
-    Hits(
-        from = as.integer(result_df$x_idx),
-        to = as.integer(result_df$subj_idx),
-        nLnode = n_x,
-        nRnode = n_subj
-    )
+    Hits(from = as.integer(hits$x_idx), to = as.integer(hits$subj_idx),
+         nLnode = n_x, nRnode = n_subj)
 }
 
-# Core nearest-neighbour engine shared by nearest(x, subject) and nearest(x).
-# `drop.self = TRUE` excludes a range from being its own neighbour, matching base
-# GenomicRanges' nearest(x, missing) (which calls .nearest(x, x, drop.self=TRUE)).
-# Self must be removed BEFORE the minimum-distance step so a range with a self
-# overlap still resolves to its next-nearest neighbour rather than to itself.
-#' @importFrom dplyr mutate filter select arrange group_by summarize collect inner_join distinct ungroup
+# nearest(x, subject) and nearest(x), where drop.self = TRUE excludes a range
+# from being its own neighbour, as base GenomicRanges' nearest(x) does
 .nearest_ddb <- function(x, subject, select, ignore.strand, drop.self = FALSE) {
     n_x <- length(x)
     n_subj <- length(subject)
-    if (n_x == 0L || n_subj == 0L) {
+    if (n_x == 0L || n_subj == 0L)
         return(.empty_nearest_result(n_x, n_subj, select, "all"))
-    }
-
-    setup <- .setup_nearest_neighbor_join(x, subject, ignore.strand)
-    joined <- setup$joined
-
-    if (drop.self) {
-        joined <- filter(joined,
-                         !!!list(call("!=",
-                                      as.name("x_idx"),
-                                      as.name("subj_idx"))))
-    }
-
-    # Compute distance: max(subj_start - x_end - 1, x_start - subj_end - 1, 0);
-    # overlapping ranges have distance 0.
-    dist_expr <- list(
-        dist = call("greatest",
-                    call("-", call("-", as.name("subj_start"), as.name("end")), 1L),
-                    call("-", call("-", as.name("start"), as.name("subj_end")), 1L),
-                    0L)
-    )
-    joined <- mutate(joined, !!!dist_expr)
-    joined <- filter(joined,
-                     !!!list(call("!", call("is.na", as.name("subj_idx")))))
-    joined <- group_by(joined, !!!list(as.name("x_idx")))
-    min_dists <- summarize(joined,
-                           !!!list(min_dist = call("min", as.name("dist"), na.rm = TRUE)))
-    min_dists <- ungroup(min_dists)
-
-    joined <- ungroup(joined)
-    joined <- inner_join(joined, min_dists, by = "x_idx", suffix = c("", "_min"))
-    joined <- filter(joined, !!!list(call("==", as.name("dist"), as.name("min_dist"))))
-
-    if (select == "arbitrary") {
-        joined <- group_by(joined, !!!list(as.name("x_idx")))
-        result <- summarize(joined,
-                            !!!list(subj_idx = call("min", as.name("subj_idx"), na.rm = TRUE)))
-        result <- ungroup(result)
-        return(.build_nearest_single_result(collect(result), n_x))
-    } else {
-        result <- select(joined, !!!lapply(c("x_idx", "subj_idx"), as.name))
-        result <- distinct(result)
-        result <- arrange(result, !!!lapply(c("x_idx", "subj_idx"), as.name))
-        return(.build_nearest_hits_result(collect(result), n_x, n_subj))
-    }
+    hits <- .nearest_hits(x, subject, "nearest", ignore.strand, drop.self = drop.self,
+                          reduce = if (select == "arbitrary") "base")
+    if (select == "arbitrary") .nearest_vector(hits, n_x)
+    else .nearest_hits_object(hits, n_x, n_subj)
 }
 
-# Core distanceToNearest engine shared by the (x, subject) and (x) forms; see
-# .nearest_ddb for the drop.self rationale (base uses drop.self=TRUE for x alone).
-#' @importFrom dplyr mutate filter select arrange group_by summarize collect inner_join distinct ungroup
 #' @importFrom S4Vectors DataFrame Hits mcols<-
 .distanceToNearest_ddb <- function(x, subject, ignore.strand, select, drop.self = FALSE) {
     n_x <- length(x)
     n_subj <- length(subject)
-    if (n_x == 0L || n_subj == 0L) {
+    empty <- function() {
         hits <- Hits(nLnode = n_x, nRnode = n_subj, sort.by.query = TRUE)
         mcols(hits) <- DataFrame(distance = integer(0))
-        return(hits)
+        hits
     }
-
-    setup <- .setup_nearest_neighbor_join(x, subject, ignore.strand)
-    joined <- setup$joined
-
-    if (drop.self) {
-        joined <- filter(joined,
-                         !!!list(call("!=", as.name("x_idx"), as.name("subj_idx"))))
-    }
-
-    dist_expr <- list(
-        dist = call("greatest",
-                    call("-", call("-", as.name("subj_start"), as.name("end")), 1L),
-                    call("-", call("-", as.name("start"), as.name("subj_end")), 1L),
-                    0L)
-    )
-    joined <- mutate(joined, !!!dist_expr)
-
-    # Filter out rows with NULL subj_idx (no match on seqnames/strand)
-    joined <- filter(joined,
-                     !!!list(call("!", call("is.na", as.name("subj_idx")))))
-
-    joined <- group_by(joined, !!!list(as.name("x_idx")))
-    min_dists <- summarize(joined,
-                           !!!list(min_dist = call("min", as.name("dist"), na.rm = TRUE)))
-    min_dists <- ungroup(min_dists)
-
-    joined <- ungroup(joined)
-    joined <- inner_join(joined, min_dists, by = "x_idx", suffix = c("", "_min"))
-    joined <- filter(joined,
-                     !!!list(call("==", as.name("dist"), as.name("min_dist"))))
-
-    if (select == "arbitrary") {
-        joined <- group_by(joined, !!!list(as.name("x_idx")))
-        result <- summarize(joined, !!!list(
-            subj_idx = call("min", as.name("subj_idx"), na.rm = TRUE),
-            distance = call("min", as.name("dist"), na.rm = TRUE)
-        ))
-        result <- ungroup(result)
-    } else {
-        result <- select(joined,
-                         !!!lapply(c("x_idx", "subj_idx", "dist"), as.name))
-        result <- mutate(result, !!!list(distance = as.name("dist")))
-        result <- select(result,
-                         !!!lapply(c("x_idx", "subj_idx", "distance"), as.name))
-        result <- distinct(result)
-    }
-
-    result <- arrange(result, !!!lapply(c("x_idx", "subj_idx"), as.name))
-    result_df <- collect(result)
-
-    if (nrow(result_df) == 0) {
-        hits <- Hits(nLnode = n_x, nRnode = n_subj, sort.by.query = TRUE)
-        mcols(hits) <- DataFrame(distance = integer(0))
-        return(hits)
-    }
-
-    hits <- Hits(from = as.integer(result_df$x_idx),
-                 to = as.integer(result_df$subj_idx),
-                 nLnode = n_x,
-                 nRnode = n_subj,
-                 sort.by.query = TRUE)
-    mcols(hits) <- DataFrame(distance = as.integer(result_df$distance))
+    if (n_x == 0L || n_subj == 0L)
+        return(empty())
+    res <- .nearest_hits(x, subject, "nearest", ignore.strand, drop.self = drop.self,
+                         reduce = if (select == "arbitrary") "base")
+    if (nrow(res) == 0L)
+        return(empty())
+    hits <- Hits(from = as.integer(res$x_idx), to = as.integer(res$subj_idx),
+                 nLnode = n_x, nRnode = n_subj, sort.by.query = TRUE)
+    mcols(hits) <- DataFrame(distance = as.integer(res$distance))
     hits
 }
 
@@ -4136,72 +4143,16 @@ function(x, subject, select = c("first", "all"), ignore.strand = FALSE)
     select <- match.arg(select)
     if (!isTRUEorFALSE(ignore.strand))
         stop("'ignore.strand' must be TRUE or FALSE")
-    
     n_x <- length(x)
     n_subj <- length(subject)
-    
-    # Handle empty cases
-    if (n_x == 0L || n_subj == 0L) {
+    if (n_x == 0L || n_subj == 0L)
         return(.empty_nearest_result(n_x, n_subj, select, "all"))
-    }
-    
-    # Setup join
-    setup <- .setup_nearest_neighbor_join(x, subject, ignore.strand)
-    joined <- setup$joined
-
-    # precede is strand-DIRECTIONAL. Base picks the convention per row by the
-    # QUERY strand (and, for a '*' query, by the SUBJECT strand): for '+'/'*' the
-    # preceded subject lies to the right (subj_start > x_end); for '-' it lies to
-    # the left (subj_end < x_start). ignore.strand collapses everything to '+'.
-    # `pf_dist` is the (positive) gap in the transcription direction, so the
-    # nearest is min(pf_dist) whichever side applies.
-    if (ignore.strand) {
-        valid_expr <- call(">", as.name("subj_start"), as.name("end"))
-        dist_expr  <- call("-", as.name("subj_start"), as.name("end"))
-    } else {
-        use_minus <- call("|",
-                          call("==", as.name("strand"), "-"),
-                          call("&",
-                               call("==", as.name("strand"), "*"),
-                               call("==", as.name("subj_strand"), "-")))
-        valid_expr <- call("if_else", use_minus,
-                           call("<", as.name("subj_end"), as.name("start")),
-                           call(">", as.name("subj_start"), as.name("end")))
-        dist_expr  <- call("if_else", use_minus,
-                           call("-", as.name("start"), as.name("subj_end")),
-                           call("-", as.name("subj_start"), as.name("end")))
-    }
-    joined <- mutate(joined, !!!list(pf_valid = valid_expr, pf_dist = dist_expr))
-    joined <- filter(joined, !!!list(as.name("pf_valid")))
-
-    # Group by x_idx
-    joined <- group_by(joined, !!!list(as.name("x_idx")))
-
-    if (select == "first") {
-        # Rank by transcription-direction distance (nearest first)
-        joined <- mutate(joined, !!!list(rk = call("dense_rank", as.name("pf_dist"))))
-        joined <- ungroup(joined)
-        joined <- filter(joined, !!!list(call("==", as.name("rk"), 1L)))
-
-        # For ties, take minimum subj_idx (base select = "first")
-        joined <- group_by(joined, !!!list(as.name("x_idx")))
-        result <- summarize(joined, !!!list(subj_idx = call("min", as.name("subj_idx"), na.rm = TRUE)))
-        result <- ungroup(result)
-
-        return(.build_nearest_single_result(collect(result), n_x))
-    } else {
-        # select == "all": base returns every subject at the NEAREST distance
-        # (the ties), not all directional subjects — so filter to the minimum
-        # pf_dist per query first (mirrors .nearest_ddb/.distanceToNearest_ddb).
-        joined <- mutate(joined, !!!list(rk = call("dense_rank", as.name("pf_dist"))))
-        joined <- ungroup(joined)
-        joined <- filter(joined, !!!list(call("==", as.name("rk"), 1L)))
-        result <- select(joined, !!!lapply(c("x_idx", "subj_idx"), as.name))
-        result <- distinct(result)
-        result <- arrange(result, !!!lapply(c("x_idx", "subj_idx"), as.name))
-
-        return(.build_nearest_hits_result(collect(result), n_x, n_subj))
-    }
+    # Subjects that tie at the nearest start are all returned by select = "all"
+    # and the one of the smallest index by "first", as base does
+    hits <- .nearest_hits(x, subject, "precede", ignore.strand,
+                          reduce = if (select == "first") "min")
+    if (select == "first") .nearest_vector(hits, n_x)
+    else .nearest_hits_object(hits, n_x, n_subj)
 })
 
 #' @export
@@ -4237,72 +4188,14 @@ function(x, subject, select = c("last", "all"), ignore.strand = FALSE)
     select <- match.arg(select)
     if (!isTRUEorFALSE(ignore.strand))
         stop("'ignore.strand' must be TRUE or FALSE")
-    
     n_x <- length(x)
     n_subj <- length(subject)
-    
-    # Handle empty cases
-    if (n_x == 0L || n_subj == 0L) {
+    if (n_x == 0L || n_subj == 0L)
         return(.empty_nearest_result(n_x, n_subj, select, "all"))
-    }
-    
-    # Setup join
-    setup <- .setup_nearest_neighbor_join(x, subject, ignore.strand)
-    joined <- setup$joined
-
-    # follow is strand-DIRECTIONAL (the mirror of precede). Base picks the
-    # convention per row by the QUERY strand (and, for a '*' query, by the SUBJECT
-    # strand): for '+'/'*' the followed subject lies to the left (subj_end <
-    # x_start); for '-' it lies to the right (subj_start > x_end). ignore.strand
-    # collapses everything to '+'. `pf_dist` is the positive gap in the
-    # transcription direction, so the nearest is min(pf_dist).
-    if (ignore.strand) {
-        valid_expr <- call("<", as.name("subj_end"), as.name("start"))
-        dist_expr  <- call("-", as.name("start"), as.name("subj_end"))
-    } else {
-        use_minus <- call("|",
-                          call("==", as.name("strand"), "-"),
-                          call("&",
-                               call("==", as.name("strand"), "*"),
-                               call("==", as.name("subj_strand"), "-")))
-        valid_expr <- call("if_else", use_minus,
-                           call(">", as.name("subj_start"), as.name("end")),
-                           call("<", as.name("subj_end"), as.name("start")))
-        dist_expr  <- call("if_else", use_minus,
-                           call("-", as.name("subj_start"), as.name("end")),
-                           call("-", as.name("start"), as.name("subj_end")))
-    }
-    joined <- mutate(joined, !!!list(pf_valid = valid_expr, pf_dist = dist_expr))
-    joined <- filter(joined, !!!list(as.name("pf_valid")))
-
-    # Group by x_idx
-    joined <- group_by(joined, !!!list(as.name("x_idx")))
-
-    if (select == "last") {
-        # Rank by transcription-direction distance (nearest first)
-        joined <- mutate(joined, !!!list(rk = call("dense_rank", as.name("pf_dist"))))
-        joined <- ungroup(joined)
-        joined <- filter(joined, !!!list(call("==", as.name("rk"), 1L)))
-
-        # For ties, take maximum subj_idx (base select = "last")
-        joined <- group_by(joined, !!!list(as.name("x_idx")))
-        result <- summarize(joined, !!!list(subj_idx = call("max", as.name("subj_idx"), na.rm = TRUE)))
-        result <- ungroup(result)
-
-        return(.build_nearest_single_result(collect(result), n_x))
-    } else {
-        # select == "all": base returns every subject at the NEAREST distance
-        # (the ties), not all directional subjects — so filter to the minimum
-        # pf_dist per query first (mirrors .nearest_ddb/.distanceToNearest_ddb).
-        joined <- mutate(joined, !!!list(rk = call("dense_rank", as.name("pf_dist"))))
-        joined <- ungroup(joined)
-        joined <- filter(joined, !!!list(call("==", as.name("rk"), 1L)))
-        result <- select(joined, !!!lapply(c("x_idx", "subj_idx"), as.name))
-        result <- distinct(result)
-        result <- arrange(result, !!!lapply(c("x_idx", "subj_idx"), as.name))
-
-        return(.build_nearest_hits_result(collect(result), n_x, n_subj))
-    }
+    hits <- .nearest_hits(x, subject, "follow", ignore.strand,
+                          reduce = if (select == "last") "max")
+    if (select == "last") .nearest_vector(hits, n_x)
+    else .nearest_hits_object(hits, n_x, n_subj)
 })
 
 #' @export

@@ -88,7 +88,8 @@ importClassesFrom(Seqinfo,Seqinfo)
 importFrom(DBI,
   dbGetQuery,
   dbQuoteIdentifier,
-  dbQuoteLiteral
+  dbQuoteLiteral,
+  dbQuoteString
 )
 importFrom(DelayedArray,
   getAutoRealizationBackend,

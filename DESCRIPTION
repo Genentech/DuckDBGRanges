@@ -1,6 +1,6 @@
 Package: DuckDBGRanges
-Version: 1.1.2
-Date: 2026-12-12
+Version: 1.1.3
+Date: 2026-12-13
 Title: DuckDB-Backed GenomicRanges Implementation
 Description:
     Provides DuckDB-backed implementations of GenomicRanges data structures

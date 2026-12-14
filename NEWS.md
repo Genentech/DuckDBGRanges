@@ -1,3 +1,17 @@
+# DuckDBGRanges 1.1.3
+
+## Bug fixes
+
+- `precede()`, `follow()`, `nearest()` and `distanceToNearest()` no longer join every query
+  range to every subject range of its sequence. The time was worse than quadratic: with ranges
+  spread over 3 sequences, `nearest()` took 1.5 seconds for 2,000 ranges, 5 for 4,000 and 66 for
+  8,000. The nearest subject is now found by joins that DuckDB
+  runs in sorted order, and 100,000 ranges take a few seconds. The results are the same
+  except where noted below.
+- `nearest(x, subject, select = "all")` and `distanceToNearest(select = "all")` agree with
+  `GenomicRanges` where a range has a nearest subject on each side at the same distance: only
+  the one that `precede()` finds is returned. Both were returned.
+
 # DuckDBGRanges 1.1.2
 
 ## Behavior changes

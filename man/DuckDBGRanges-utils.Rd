@@ -325,8 +325,11 @@ Methods for finding the nearest ranges in a subject:
   }
   \item{\code{nearest(x, subject, select=c("arbitrary", "all"), ignore.strand=FALSE)}:}{
     For each range in x, find the index of the nearest range in subject.
-    Distance is 0 for overlapping ranges. For ties, one match is selected
-    arbitrarily (minimum index). Returns an integer vector or Hits object.
+    Distance is 0 for ranges that overlap or touch. Like
+    \code{GenomicRanges}, when the nearest range on each side of x is as near
+    as the other, \code{select="all"} returns only the one that
+    \code{precede} finds, and \code{select="arbitrary"} one of ties.
+    Returns an integer vector or Hits object.
     When \code{subject} is omitted (\code{nearest(x)}), each range's nearest
     neighbour is found among the \emph{other} ranges of x -- a range is never
     its own nearest neighbour -- matching base GenomicRanges' \code{drop.self}.

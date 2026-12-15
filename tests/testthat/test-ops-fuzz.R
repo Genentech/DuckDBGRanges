@@ -72,8 +72,8 @@ test_that("the SQL of a result does not grow with the operations that made it", 
     sel <- vapply(names(.rf_ops), function(op) .select_count(.rf_ops[[op]](dx, dy, FALSE))[["selects"]], 1L)
     # the most SELECTs that a result of each operation may carry (it was 144 for setdiff
     # and 180 for intersect, when the reduced inputs were written into the query again at
-    # each use)
-    limit <- c(reduce = 20L, disjoin = 20L, range = 15L, gaps = 50L, union = 20L, intersect = 30L, setdiff = 20L)
+    # each use; intersect has 32 since its join is written on blocks of positions)
+    limit <- c(reduce = 20L, disjoin = 20L, range = 15L, gaps = 50L, union = 20L, intersect = 40L, setdiff = 20L)
     for (op in names(sel))
         expect_lte(sel[[op]], limit[[op]], label = paste(op, "SELECTs"))
     # a chain adds to the query of its last step, it does not multiply it

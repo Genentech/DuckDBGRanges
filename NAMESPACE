@@ -194,6 +194,7 @@ importFrom(bit64,
   is.integer64
 )
 importFrom(dbplyr,
+  copy_inline,
   remote_con,
   sql_render,
   window_order

@@ -1,3 +1,54 @@
+# DuckDBGRanges 1.0.4
+
+## Behavior changes
+
+- `intersect()` clips its result to the lengths of the sequences, as `GenomicRanges` does:
+  the end is at most the length where it is known, the start is at least 1, and a range that
+  falls wholly outside is dropped. It returned the ranges as they overlapped, so for ranges
+  past the end of a sequence of length 100 that run 95 to 130 and 90 to 140 it gave 95 to 130
+  and now gives 95 to 100. `setdiff()` has clipped its result since 0.99.13.
+
+## Bug fixes
+
+- `setdiff()` of two `DuckDBGRanges` is a sweep over the starts and ends of both, and no
+  longer joins every range of `x` with every range of `y` of its sequence and strand. On
+  100,000 ranges for each input over 24 sequences it took 10.5 seconds (19.9 with
+  `ignore.strand = TRUE`) and takes 0.3 now, with the same ranges (compared on 100,000
+  ranges for each input and, with `GenomicRanges`, on seeded random cases). On 1,000,000
+  ranges for each input the join did not finish one call in 10 minutes, and the sweep takes
+  1.9 seconds (1.2 with `ignore.strand = TRUE`), with the collection of about 900,000 ranges
+  into R included. The sweep reads each input once and clips the ranges of `x` to the lengths
+  of the sequences that are known as part of the same query.
+- `union()`, `intersect()` and `setdiff()` build one object, the result. They built one for
+  each step (the ranges without their empty ranges, each reduced input, the clipped
+  ranges), and each build counted the rows of everything below it with a query of its own and
+  wrote the whole lazy query of the step into the next one again. A `setdiff()` of 7 ranges
+  by 4 sent 55 statements to DuckDB and sends 2 now; `intersect()` sent 40 and sends 1, and
+  `union()` sent 9 and sends 1. On those inputs `setdiff()` takes 0.09 seconds (3.4 before),
+  `intersect()` 0.37 (0.9 before) and `union()` 0.19 (0.23 before).
+- The sequence order of the ranges is written into the query, as a list of values, when the
+  sequences number 500 or fewer. It was a temporary table that was never dropped: a
+  `setdiff()` left 7 of them on each call, and now leaves none. `gaps()` still leaves one. A
+  genome with more than 500 sequences keeps a temporary table.
+- Internally, `.reduce_conn()` and `.drop_empty_conn()` give the lazy query of a reduction and
+  of the ranges that have width, for the operations that have steps after them.
+
+## Tests
+
+- A seeded comparison with `GenomicRanges` for `reduce`, `disjoin`, `range`, `gaps`, `union`,
+  `intersect` and `setdiff` on inputs numbered by row, keyed, and subset, with no ranges, only
+  ranges of no width, duplicates, unknown sequence lengths and a level that only `y` has. It
+  also checks what a comparison of ranges does not see: the row-number key, the order of
+  the rows, and a subset by position. Six chains of operations are compared the same way, and
+  the clipping of `intersect()` and `setdiff()` has cases of its own.
+- The statements that an operation sends, the temporary tables that it leaves and the size of
+  the SQL of its result have a budget in the tests that a change must not exceed.
+- Every operation is checked with a repeated `set.seed()` and for a result that is read after
+  its inputs are removed.
+- The two random comparisons of `setdiff()` and `gaps()` with `GenomicRanges` that took
+  most of the time of the suite run 10 rounds, where they ran 20 and 25. The rounds are the
+  first of the same seeded streams.
+
 # DuckDBGRanges 1.0.3
 
 ## Bug fixes

@@ -528,6 +528,58 @@ function(q_start, s_start, q_end, s_end, q_strand, s_strand, maxgap = -1L,
     conn
 }
 
+# The join condition "the interval of the first side reaches the interval of the
+# second": x_lo <= y_hi and x_hi >= y_lo, from the names of the four columns
+.overlap_join_by <- function(x_lo, x_hi, y_lo, y_hi) {
+    do.call(dplyr::join_by, list(call("<=", as.name(x_lo), as.name(y_hi)),
+                                 call(">=", as.name(x_hi), as.name(y_lo))))
+}
+
+# The join of two lazy tables of ranges on overlap (type "any"). Each side has
+# the columns 'seqnames', 'start', 'end' and 'strand' and one column of its own
+# index ('qcol', 'scol'). Every sequence is given a block of 2^33 positions, and
+# both inequalities of the overlap are written on the shifted positions, so
+# that the join has no equality: DuckDB plans an IEJoin (sort and bit-array
+# scan) and not a hash join on 'seqnames' that compares every range of a
+# sequence with every range of the same sequence in the other table. Ranges of
+# two sequences cannot overlap because the blocks are further apart than any
+# coordinate plus 'maxgap' can reach. Returns a lazy table of (qcol, scol).
+#' @importFrom dplyr inner_join mutate select filter
+.overlap_pairs_conn <- function(query_conn, subject_conn, levels, qcol, scol,
+                                maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
+{
+    conditions <- .build_overlap_conditions(
+        q_start = as.name("query_start"), s_start = as.name("subject_start"),
+        q_end = as.name("query_end"), s_end = as.name("subject_end"),
+        q_strand = as.name("query_strand"), s_strand = as.name("subject_strand"),
+        maxgap = maxgap, minoverlap = minoverlap, ignore.strand = ignore.strand)
+    if (length(levels) > 500L || maxgap > .Machine$integer.max - 1L) {
+        result <- inner_join(query_conn, subject_conn, by = "seqnames")
+        result <- .apply_overlap_filters(result, conditions)
+        return(select(result, !!!lapply(c(qcol, scol), as.name)))
+    }
+    conditions$start_cond <- NULL
+    conditions$end_cond <- NULL
+    gap <- as.integer(maxgap) + 1L
+    ranks <- data.frame(seqnames = levels, `__block__` = seq_along(levels) - 1L,
+                        stringsAsFactors = FALSE, check.names = FALSE)
+    ranks_tbl <- .small_table(query_conn, ranks, "ovlrank_")
+    shifted <- function(conn, pre, bump) {
+        conn <- inner_join(conn, ranks_tbl, by = "seqnames")
+        lo <- sprintf('"__block__"::BIGINT * 8589934592 + %s_start - %d', pre, if (bump) gap else 0L)
+        hi <- sprintf('"__block__"::BIGINT * 8589934592 + %s_end + %d', pre, if (bump) gap else 0L)
+        conn <- mutate(conn, !!!setNames(list(dplyr::sql(lo), dplyr::sql(hi)), paste0(pre, c("_lo", "_hi"))))
+        conn
+    }
+    q <- shifted(query_conn, "query", TRUE)
+    s <- shifted(subject_conn, "subject", FALSE)
+    q <- select(q, -all_of(c("seqnames", "__block__")))
+    s <- select(s, -all_of(c("seqnames", "__block__")))
+    result <- inner_join(q, s, by = .overlap_join_by("query_lo", "query_hi", "subject_lo", "subject_hi"))
+    result <- .apply_overlap_filters(result, conditions)
+    select(result, !!!lapply(c(qcol, scol), as.name))
+}
+
 # Build the (unmaterialized) overlap-hit join for two DuckDBGRanges.
 #
 # Split out of findOverlaps(DuckDBGRanges, DuckDBGRanges) so the query plan can
@@ -540,7 +592,8 @@ function(q_start, s_start, q_end, s_end, q_strand, s_strand, maxgap = -1L,
 #' @importFrom dbplyr window_order
 #' @importFrom DuckDBDataFrame tblconn
 .overlap_join_tbl <-
-function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
+function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE,
+         sorted = TRUE)
 {
     query_select <- setNames(
         lapply(c("query_idx", "seqnames", "start", "end", "strand"), as.name),
@@ -569,10 +622,10 @@ function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
         ignore.strand = ignore.strand)
 
     result_cols <- lapply(c("query_idx", "subject_idx"), as.name)
-    result <- inner_join(query_conn, subject_conn, by = "seqnames")
-    result <- .apply_overlap_filters(result, conditions)
-    result <- select(result, !!!result_cols)
-    arrange(result, !!!result_cols)
+    result <- .overlap_pairs_conn(query_conn, subject_conn,
+        union(seqlevels(query), seqlevels(subject)), "query_idx", "subject_idx",
+        maxgap = maxgap, minoverlap = minoverlap, ignore.strand = ignore.strand)
+    if (sorted) arrange(result, !!!result_cols) else result
 }
 
 # Return DuckDB's query plan for a lazy dplyr tbl as a single string.
@@ -788,22 +841,10 @@ function(query, subject, maxgap = -1L, minoverlap = 0L,
                                         con, "subject_idx", "ovl_s")
     subject_conn <- select(subject_conn, !!!subject_select)
 
-    # Build overlap conditions (seqnames handled by inner_join)
-    conditions <- .build_overlap_conditions(
-        q_start = as.name("query_start"),
-        s_start = as.name("subject_start"),
-        q_end = as.name("query_end"),
-        s_end = as.name("subject_end"),
-        q_strand = as.name("query_strand"),
-        s_strand = as.name("subject_strand"),
-        maxgap = maxgap, minoverlap = minoverlap,
-        ignore.strand = ignore.strand)
-
-    # Join on seqnames and filter for overlaps
     result_cols <- lapply(c("query_idx", "subject_idx"), as.name)
-    result <- inner_join(query_tbl, subject_conn, by = "seqnames")
-    result <- .apply_overlap_filters(result, conditions)
-    result <- select(result, !!!result_cols)
+    result <- .overlap_pairs_conn(query_tbl, subject_conn,
+        union(seqlevels(query), seqlevels(subject)), "query_idx", "subject_idx",
+        maxgap = maxgap, minoverlap = minoverlap, ignore.strand = ignore.strand)
     result <- arrange(result, !!!result_cols)
     hits_df <- collect(result)
 
@@ -930,21 +971,10 @@ function(query, subject, maxgap = -1L, minoverlap = 0L,
     subject_conn <- tblconn(subject@frame)
     subject_conn <- select(subject_conn, !!!subject_select)
 
-    # Build overlap conditions (seqnames handled by inner_join)
-    conditions <- .build_overlap_conditions(
-        q_start = as.name("query_start"),
-        s_start = as.name("subject_start"),
-        q_end = as.name("query_end"),
-        s_end = as.name("subject_end"),
-        q_strand = as.name("query_strand"),
-        s_strand = as.name("subject_strand"),
-        maxgap = maxgap, minoverlap = minoverlap,
-        ignore.strand = ignore.strand)
-
-    # Join on seqnames and count by query_idx
     groups <- list(query_idx = as.name("query_idx"))
-    result <- inner_join(query_tbl, subject_conn, by = "seqnames")
-    result <- .apply_overlap_filters(result, conditions)
+    result <- .overlap_pairs_conn(query_tbl, subject_conn,
+        union(seqlevels(query), seqlevels(subject)), "query_idx", NULL,
+        maxgap = maxgap, minoverlap = minoverlap, ignore.strand = ignore.strand)
     result <- group_by(result, !!!groups)
     result <- summarize(result, count = n(), .groups = "drop")
     counts <- collect(result)
@@ -962,11 +992,24 @@ function(query, subject, maxgap = -1L, minoverlap = 0L,
          type = c("any", "start", "end", "within", "equal"),
          ignore.strand = FALSE)
 {
-    hits <- findOverlaps(query, subject,
-        maxgap = maxgap, minoverlap = minoverlap,
-        type = type, select = "all",
-        ignore.strand = ignore.strand)
-    countQueryHits(hits)
+    type <- match.arg(type)
+    if (type != "any") {
+        stop("only type='any' is currently supported for DuckDBGRanges")
+    }
+    nq <- length(query)
+    if (nq == 0L)
+        return(integer(0L))
+    if (length(subject) == 0L)
+        return(rep(0L, nq))
+    # count the hits of each query in DuckDB: only one row per query comes back
+    result <- .overlap_join_tbl(query, subject, maxgap = maxgap,
+        minoverlap = minoverlap, ignore.strand = ignore.strand, sorted = FALSE)
+    result <- group_by(result, !!as.name("query_idx"))
+    result <- summarize(result, count = n(), .groups = "drop")
+    counts <- collect(result)
+    ans <- rep(0L, nq)
+    ans[as.integer(counts$query_idx)] <- as.integer(counts$count)
+    ans
 })
 
 #' @export
@@ -1058,21 +1101,10 @@ function(query, subject, maxgap, minoverlap, type, ignore.strand = FALSE)
         subject_conn <- tbl(con, subject_name)
     }
 
-    # Build overlap conditions (seqnames handled by inner_join)
-    conditions <- .build_overlap_conditions(
-        q_start = as.name("query_start"),
-        s_start = as.name("subject_start"),
-        q_end = as.name("query_end"),
-        s_end = as.name("subject_end"),
-        q_strand = as.name("query_strand"),
-        s_strand = as.name("subject_strand"),
-        maxgap = maxgap, minoverlap = minoverlap,
-        ignore.strand = ignore.strand)
-
-    # Join on seqnames, filter to overlaps, get distinct keycol values
     query_keycol <- as.name("query_keycol")
-    result <- inner_join(query_conn, subject_conn, by = "seqnames")
-    result <- .apply_overlap_filters(result, conditions)
+    result <- .overlap_pairs_conn(query_conn, subject_conn,
+        union(seqlevels(query), seqlevels(subject)), "query_keycol", NULL,
+        maxgap = maxgap, minoverlap = minoverlap, ignore.strand = ignore.strand)
     result <- distinct(result, !!query_keycol)
     overlap_keys <- pull(collect(result), !!query_keycol)
 
@@ -3543,6 +3575,24 @@ function(x, y, ignore.strand = FALSE)
     union(x_ddb, y, ignore.strand = ignore.strand)
 })
 
+# The overlapping pairs of two reduced lazy queries as a join on seqnames (and
+# strand), with the columns x_start, x_end, y_start, y_end, seqnames and strand
+#' @importFrom dplyr filter inner_join mutate select
+.intersect_pairs_hash <- function(conn_x, conn_y, ignore.strand) {
+    conn_x <- mutate(conn_x, x_start = start, x_end = end)
+    conn_x <- select(conn_x, !!!lapply(c("seqnames", "strand", "x_start", "x_end"), as.name))
+    conn_y <- mutate(conn_y, y_start = start, y_end = end)
+    conn_y <- select(conn_y, !!!lapply(c("seqnames", "strand", "y_start", "y_end"), as.name))
+    if (ignore.strand) {
+        joined <- inner_join(conn_x, conn_y, by = "seqnames")
+        joined <- mutate(joined, !!!setNames(list(as.name("strand.x")), "strand"))
+    } else {
+        joined <- inner_join(conn_x, conn_y, by = c("seqnames", "strand"))
+    }
+    filter(joined, !!!list(call("<=", as.name("x_start"), as.name("y_end")),
+                           call(">=", as.name("x_end"), as.name("y_start"))))
+}
+
 #' @export
 #' @importFrom DuckDBDataFrame tblconn
 #' @importFrom dplyr arrange distinct filter group_by inner_join mutate select summarize
@@ -3573,37 +3623,34 @@ function(x, y, ignore.strand = FALSE)
     conn_x <- .reduce_conn(.drop_empty_conn(tblconn(x@frame)), ignore.strand = ignore.strand)
     conn_y <- .reduce_conn(.drop_empty_conn(tblconn(y@frame)), ignore.strand = ignore.strand)
 
-    # Rename columns for join
-    x_rename <- list(
-        x_start = as.name("start"),
-        x_end = as.name("end")
-    )
-    conn_x <- mutate(conn_x, !!!x_rename)
-    conn_x <- select(conn_x, !!!lapply(c("seqnames", "strand", "x_start", "x_end"), as.name))
-
-    y_rename <- list(
-        y_start = as.name("start"),
-        y_end = as.name("end")
-    )
-    conn_y <- mutate(conn_y, !!!y_rename)
-    conn_y <- select(conn_y, !!!lapply(c("seqnames", "strand", "y_start", "y_end"), as.name))
-
-    # Join on seqnames (and strand if not ignore.strand)
-    if (ignore.strand) {
-        joined <- inner_join(conn_x, conn_y, by = "seqnames")
-        # Use strand from x (which is "*" if ignore.strand was applied in reduce)
-        strand_fix <- list(strand = as.name("strand.x"))
-        joined <- mutate(joined, !!!strand_fix)
+    # Overlapping pairs of the reduced ranges, joined as two inequalities on
+    # positions shifted by a block for each sequence (and strand), which DuckDB
+    # runs as an IEJoin and not as a hash join on seqnames and strand that
+    # compares every range with every range of the same sequence and strand
+    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
+    levels <- seqlevels(merged_seqinfo)
+    if (length(levels) > 500L) {
+        # the blocks of that many sequences would be a temporary table that is
+        # never dropped: join on seqnames and strand
+        joined <- .intersect_pairs_hash(conn_x, conn_y, ignore.strand)
     } else {
-        joined <- inner_join(conn_x, conn_y, by = c("seqnames", "strand"))
+        ranks <- data.frame(seqnames = levels, `__block__` = seq_along(levels) - 1L,
+                            stringsAsFactors = FALSE, check.names = FALSE)
+        ranks_tbl <- .small_table(conn_x, ranks, "ovlrank_")
+        side <- function(conn, pre) {
+            conn <- inner_join(conn, ranks_tbl, by = "seqnames")
+            blk <- if (ignore.strand) '"__block__"::BIGINT' else
+                "(\"__block__\"::BIGINT * 3 + CASE strand WHEN '+' THEN 0 WHEN '-' THEN 1 ELSE 2 END)"
+            conn <- mutate(conn, !!!setNames(list(
+                dplyr::sql(sprintf('%s * 8589934592 + "start"', blk)),
+                dplyr::sql(sprintf('%s * 8589934592 + "end"', blk)),
+                as.name("start"), as.name("end")), paste0(pre, c("_lo", "_hi", "_start", "_end"))))
+            sel <- c(paste0(pre, c("_lo", "_hi", "_start", "_end")), if (pre == "x") c("seqnames", "strand"))
+            select(conn, !!!lapply(sel, as.name))
+        }
+        joined <- inner_join(side(conn_x, "x"), side(conn_y, "y"),
+                             by = .overlap_join_by("x_lo", "x_hi", "y_lo", "y_hi"))
     }
-
-    # Filter for actual overlaps: x_start <= y_end AND x_end >= y_start
-    overlap_filter <- list(
-        call("<=", as.name("x_start"), as.name("y_end")),
-        call(">=", as.name("x_end"), as.name("y_start"))
-    )
-    joined <- filter(joined, !!!overlap_filter)
 
     # Compute intersection coordinates: [MAX(x_start, y_start), MIN(x_end, y_end)]
     intersect_mutate <- list(
@@ -3613,7 +3660,6 @@ function(x, y, ignore.strand = FALSE)
     joined <- mutate(joined, !!!intersect_mutate)
 
     # GenomicRanges clips the result to the lengths of the sequences
-    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
     joined <- .clip_conn(joined, seqlengths(merged_seqinfo))
 
     # Compute width
@@ -3884,10 +3930,49 @@ function(x, y, ignore.strand = FALSE)
     drop <- function(alias)
         if (drop.self) sprintf(" AND s.si <> %s.x_idx", alias) else ""
 
-    step1 <- if (nearest) {
+    # the sequences that the ranges are on: up to 500 of them the touching
+    # subjects are found by the join of blocks below, and above that by a hash
+    # join on the sequence, which is as fast where few ranges share a sequence
+    sq <- if (nearest) sort(unique(c(
+        dplyr::pull(dplyr::distinct(dplyr::select(tblconn(x@frame, select = FALSE), !!!as.list("seqnames")))),
+        dplyr::pull(dplyr::distinct(dplyr::select(tblconn(subject@frame, select = FALSE), !!!as.list("seqnames")))))),
+        method = "radix")
+    step1 <- if (nearest && length(sq) > 500L) {
         paste0("d0 AS (SELECT DISTINCT xp.x_idx, s.si, 0 AS distance FROM xp JOIN s ",
                "ON s.sq = xp.sq AND s.sk = xp.sk AND s.ss <= xp.xe + 1 AND s.se >= xp.xs - 1",
                " WHERE TRUE", drop("xp"), "),\n")
+    } else if (nearest) {
+        # The subjects that overlap or touch a range are found by a join with
+        # two inequalities and no equality. Each (sequence, strand key) pair is
+        # given a block of 2^33 positions so that the pairs of two blocks never
+        # match, which DuckDB runs as an IEJoin (sort and scan) where a hash
+        # join on (sq, sk) compares every range with every subject of its
+        # sequence. The join is run as a statement of its own into a temporary
+        # table: inside the CTE chain below, DuckDB plans it as a piecewise
+        # merge join, which is as slow as the hash join.
+        off <- function(a) sprintf(paste0(
+            "(r.r * 4 + CASE %s.sk WHEN '+' THEN 0 WHEN '-' THEN 1 WHEN '*' THEN 2 ELSE 3 END)",
+            "::BIGINT * 8589934592"), a)
+        d0_name <- .tempTableName("nearest_d0_")
+        on.exit(DBI::dbExecute(db_conn, paste("DROP TABLE IF EXISTS", d0_name)), add = TRUE)
+        d0_head <- paste0(
+            "WITH x AS (SELECT x_idx, seqnames AS sq, \"start\" AS xs, \"end\" AS xe, ",
+            "strand AS xstr FROM (", x_sql, ")),\n",
+            "s AS (SELECT subj_idx AS si, seqnames AS sq, \"start\" AS ss, \"end\" AS se, ",
+            "strand AS sstr, ", sk, " AS sk FROM (", s_sql, ")),\n",
+            "p(xstr, sk, dir) AS (VALUES ", .values_sql(probes, db_conn), "),\n",
+            "xp AS (SELECT x.*, p.sk, p.dir FROM x JOIN p ON p.xstr IS NULL OR p.xstr = x.xstr),\n",
+            "sqr(sq, r) AS (VALUES ",
+            paste(sprintf("(%s, %d)", as.character(dbQuoteString(db_conn, sq)), seq_along(sq) - 1L),
+                  collapse = ", "), ")\n")
+        DBI::dbExecute(db_conn, paste0(
+            "CREATE TEMPORARY TABLE ", d0_name, " AS ", d0_head,
+            "SELECT DISTINCT xp.x_idx, s.si, 0 AS distance FROM ",
+            "(SELECT xp.*, ", off("xp"), " AS off FROM xp JOIN sqr r ON r.sq = xp.sq) xp JOIN ",
+            "(SELECT s.*, ", off("s"), " AS off FROM s JOIN sqr r ON r.sq = s.sq) s ",
+            "ON xp.off + xp.xs - 1 <= s.off + s.se AND xp.off + xp.xe + 1 >= s.off + s.ss",
+            " WHERE TRUE", drop("xp")))
+        paste0("d0 AS (SELECT x_idx, si, distance FROM ", d0_name, "),\n")
     } else {
         "d0 AS (SELECT NULL::BIGINT AS x_idx, NULL::BIGINT AS si, 0 AS distance WHERE FALSE),\n"
     }

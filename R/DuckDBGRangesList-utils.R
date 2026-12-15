@@ -169,20 +169,13 @@ function(x, ..., with.revmap = FALSE, ignore.strand = FALSE, na.rm = FALSE)
         group_by(!!!list_groups) |>
         summarize(!!!list_aggr, .groups = "drop")
 
-    # Step 4: Add integer index column using CASE WHEN to preserve order
-    # Build CASE WHEN expression that maps keyvals to their positions
-    conn_db <- dbconn(x)
-    quoted_keycol <- as.character(dbQuoteIdentifier(conn_db, keycol))
-    case_expr <- sprintf("CASE %s %s END",
-                         paste0(sprintf("WHEN %s = %s THEN %d",
-                                        quoted_keycol,
-                                        dbQuoteLiteral(conn_db, keyvals),
-                                        seq_along(keyvals)),
-                                collapse = " "),
-                         sprintf("ELSE %d", length(keyvals) + 1L))
-
-    idx_mutate <- list(`__row_idx__` = sql(case_expr))
-    list_conn <- mutate(list_conn, !!!idx_mutate)
+    # Step 4: Add integer index column (the position of the key) by joining to a
+    # table of the keys, which costs O(number of elements), where a CASE WHEN
+    # with one branch per key costs O(number of elements ^ 2) to run
+    idx_df <- data.frame(keyvals, seq_along(keyvals), stringsAsFactors = FALSE)
+    names(idx_df) <- c(keycol, "__row_idx__")
+    list_conn <- dplyr::inner_join(list_conn, .small_table(list_conn, idx_df, "keyidx_"),
+                                   by = keycol)
 
     # Step 5: Build datacols with computed end column
     datacols <- as.expression(c(seqnames = as.name("seqnames"),

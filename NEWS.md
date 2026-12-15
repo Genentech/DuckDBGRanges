@@ -1,3 +1,22 @@
+# DuckDBGRanges 1.1.5
+
+## Performance
+
+- `findOverlaps()`, `countOverlaps()`, `overlapsAny()`, `subsetByOverlaps()` and the
+  other overlap operations join the two tables on overlap with an inequality join over
+  one position axis, where each sequence has a block of its own, so DuckDB plans an
+  IEJoin and does not compare every range of a sequence with every range of the same
+  sequence of the other table (`findOverlaps()` of a large query against a large subject:
+  2.75 s to 0.24 s). With more than 500 sequences the hash join on the sequence name is
+  kept, as it is the faster of the two there.
+- `countOverlaps()` counts the hits of each query in DuckDB, and only one row for each
+  query comes back.
+- `range()` of a `DuckDBGRangesList` is one grouped query over the elements and not one
+  for each element (50,000 elements: 13.2 s to 0.5 s).
+- `intersect()` pairs the ranges with the same join (1e6 ranges: 75 s to 8.4 s).
+- `nearest()` of a large query against a large subject is 6 times faster
+  (32 s to 5.3 s); above 500 sequences it keeps the earlier plan.
+
 # DuckDBGRanges 1.1.4
 
 ## Behavior changes

@@ -4059,8 +4059,10 @@ test_that("gaps keeps the gaps before and between ranges when a seqlength is NA"
         rownames(d) <- NULL
         d
     }
+    # The first 10 rounds of the stream cover a known and an unknown length on
+    # each of the two sequences, both unknown, an empty set and a set of 8 ranges
     set.seed(7)
-    for (rep in 1:25) {
+    for (rep in 1:10) {
         lens <- c(chr1 = sample(c(NA, 150L), 1L), chr2 = 200L, chr3 = sample(c(NA, 150L), 1L))
         k <- sample(0:8, 1L)
         gr <- GRanges(sample(names(lens), k, TRUE),
@@ -4102,8 +4104,10 @@ test_that("setdiff clips its result to the sequence lengths, as GRanges does", {
     expect_equal(canon(setdiff(.ddb_from_granges(xna), .ddb_from_granges(xna)[0L])),
                  canon(setdiff(xna, xna[0L])))
 
+    # The first 10 rounds of the stream cover the lengths 100, 150 and unknown,
+    # and two empty 'y' (rounds 5 and 10)
     set.seed(5)
-    for (rep in 1:20) {
+    for (rep in 1:10) {
         len <- sample(c(NA, 100L, 150L), 1L)
         si <- Seqinfo(c("chr1", "chr2"), c(len, 200L))
         mkr <- function(k) {

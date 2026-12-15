@@ -590,20 +590,60 @@ function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
     paste(unlist(plan, use.names = FALSE), collapse = "\n")
 }
 
+# A small data frame as a table of a lazy query's connection: written into the
+# query as a list of values up to 500 rows, which takes no statement of its own
+# and leaves no table behind, and as a temporary table above that, as a list of
+# thousands of values would make the SQL of every result long.
+#' @importFrom dbplyr copy_inline remote_con
+#' @importFrom dplyr copy_to
+.small_table <- function(conn, df, prefix) {
+    if (nrow(df) <= 500L) {
+        copy_inline(remote_con(conn), df)
+    } else {
+        copy_to(remote_con(conn), df, name = .tempTableName(prefix),
+                temporary = TRUE, overwrite = FALSE)
+    }
+}
+
+# The ranges of a lazy query clipped to [1, L] for each sequence whose length L
+# is known, as GenomicRanges clips the result of intersect() and setdiff(): the
+# start is at least 1 whatever the length, the end is at most L where L is known,
+# and a range that falls wholly outside is dropped. 'conn' has seqnames, start
+# and end; the columns that it has are kept, and 'width' is not recomputed.
+#' @importFrom dplyr filter left_join mutate select
+.clip_conn <- function(conn, lengths) {
+    known <- !is.na(lengths)
+    if (any(known)) {
+        bounds <- data.frame(seqnames = names(lengths)[known],
+                             `__bound_end__` = as.integer(lengths[known]),
+                             stringsAsFactors = FALSE, check.names = FALSE)
+        conn <- left_join(conn, .small_table(conn, bounds, "bounds_"), by = "seqnames")
+        end <- call("least", as.name("end"),
+                    call("coalesce", as.name("__bound_end__"), as.name("end")))
+    } else {
+        end <- as.name("end")
+    }
+    conn <- mutate(conn, !!!list(start = call("greatest", as.name("start"), 1L), end = end))
+    filter(conn, !!!list(call("<=", as.name("start"), as.name("end"))))
+}
+
 # Integer ranks for ordering. A GRanges is ordered by the rank of the seqname in
 # the seqlevels (not by the seqname as text) and by strand in the order +, -, *
 # (not by the strand as text, where * comes first). The seqlevel ranks come from
 # a small table joined on seqname, which costs the same however many seqlevels
-# there are; a seqname that is not a seqlevel has no rank and sorts last.
-#' @importFrom dbplyr remote_con
+# there are; a seqname that is not a seqlevel has no rank and sorts last. Up to
+# 500 seqlevels the table is written into the query as a list of values, which
+# takes no statement of its own and leaves no table behind; a genome with more
+# (a draft assembly with thousands of contigs) gets a temporary table, as the
+# list would make the SQL of every result long.
+#' @importFrom dbplyr copy_inline remote_con
 #' @importFrom dplyr copy_to left_join mutate sql
 #' @importFrom Seqinfo seqlevels
 .add_order_ranks <- function(conn, seqinfo) {
     lv <- seqlevels(seqinfo)
     ranks <- data.frame(seqnames = lv, `__seq_rank__` = seq_along(lv),
                         stringsAsFactors = FALSE, check.names = FALSE)
-    ranks <- copy_to(remote_con(conn), ranks, name = basename(tempfile("seqrank_")),
-                     temporary = TRUE, overwrite = FALSE)
+    ranks <- .small_table(conn, ranks, "seqrank_")
     conn <- left_join(conn, ranks, by = "seqnames")
     mutate(conn, `__strand_rank__` = sql(
         "CASE strand WHEN '+' THEN 1 WHEN '-' THEN 2 WHEN '*' THEN 3 ELSE 4 END"))
@@ -628,10 +668,16 @@ function(query, subject, maxgap = -1L, minoverlap = 0L, ignore.strand = FALSE)
     if (length(x) == 0L) {
         return(x)
     }
-    conn <- select(tblconn(x@frame),
-                   !!!lapply(c("seqnames", "start", "end", "width", "strand"), as.name))
-    conn <- filter(conn, !!!list(call(">", as.name("width"), 0L)))
-    .build_DuckDBGRanges(conn, seqinfo(x))
+    .build_DuckDBGRanges(.drop_empty_conn(tblconn(x@frame)), seqinfo(x))
+}
+
+# The lazy query of ranges without the ranges of no width. A step of an
+# operation that has more steps after it uses this and not .drop_empty_ranges(),
+# which builds an object, and a build counts the rows of everything below it.
+#' @importFrom dplyr filter select
+.drop_empty_conn <- function(conn) {
+    conn <- select(conn, !!!lapply(c("seqnames", "start", "end", "width", "strand"), as.name))
+    filter(conn, !!!list(call(">", as.name("width"), 0L)))
 }
 
 # This helper consolidates the common pattern of creating a new DuckDBGRanges
@@ -2828,41 +2874,15 @@ function(x, start = NA, end = NA, keep.all.ranges = FALSE, use.names = TRUE)
 ### Uses SQL window functions to identify merge groups via cumulative max of end.
 ###
 
-#' @export
-#' @importFrom DuckDBDataFrame tblconn
-#' @importFrom IRanges reduce
+# The lazy query of the reduced ranges of a lazy query of ranges (columns
+# seqnames, start, end, strand): the merging of overlapping ranges, and of ranges
+# that are less than 'min.gapwidth' apart, per sequence and strand. It builds no
+# object, so that the operations that reduce their inputs (union, intersect,
+# setdiff) build one object at the end and not one for each step.
 #' @importFrom dbplyr window_order
 #' @importFrom dplyr arrange case_when filter group_by mutate select summarize ungroup
-#' @importFrom S4Vectors new2
-setMethod("reduce", "DuckDBGRanges",
-function(x, drop.empty.ranges = FALSE, min.gapwidth = 1L,
-         with.revmap = FALSE, with.inframe.attrib = FALSE,
-         ignore.strand = FALSE)
-{
-    if (!isTRUEorFALSE(drop.empty.ranges))
-        stop("'drop.empty.ranges' must be TRUE or FALSE")
-    if (!isSingleNumber(min.gapwidth))
-        stop("'min.gapwidth' must be a single integer")
-    min.gapwidth <- as.integer(min.gapwidth)
-    if (min.gapwidth < 0L)
-        stop("'min.gapwidth' must be non-negative")
-    if (!isTRUEorFALSE(with.revmap))
-        stop("'with.revmap' must be TRUE or FALSE")
-    if (with.revmap)
-        warning("'with.revmap' is not supported for DuckDBGRanges, ignoring")
-    if (!identical(with.inframe.attrib, FALSE))
-        stop("'with.inframe.attrib' is not supported for DuckDBGRanges")
-    if (!isTRUEorFALSE(ignore.strand))
-        stop("'ignore.strand' must be TRUE or FALSE")
-
-    if (length(x) == 0L) {
-        # Return empty DuckDBGRanges
-        return(x)
-    }
-
-    frame <- x@frame
-    conn <- tblconn(frame)
-
+.reduce_conn <- function(conn, drop.empty.ranges = FALSE, min.gapwidth = 1L,
+                         ignore.strand = FALSE) {
     # Drop empty ranges if requested (width <= 0)
     if (drop.empty.ranges) {
         filter_expr <- list(call(">", as.name("end"), call("-", as.name("start"), 1L)))
@@ -2937,7 +2957,43 @@ function(x, drop.empty.ranges = FALSE, min.gapwidth = 1L,
         width = as.name("width"),
         strand = as.name("strand")
     )
-    conn <- select(conn, !!!select_cols)
+    select(conn, !!!select_cols)
+}
+
+#' @export
+#' @importFrom DuckDBDataFrame tblconn
+#' @importFrom IRanges reduce
+#' @importFrom dbplyr window_order
+#' @importFrom dplyr arrange case_when filter group_by mutate select summarize ungroup
+#' @importFrom S4Vectors new2
+setMethod("reduce", "DuckDBGRanges",
+function(x, drop.empty.ranges = FALSE, min.gapwidth = 1L,
+         with.revmap = FALSE, with.inframe.attrib = FALSE,
+         ignore.strand = FALSE)
+{
+    if (!isTRUEorFALSE(drop.empty.ranges))
+        stop("'drop.empty.ranges' must be TRUE or FALSE")
+    if (!isSingleNumber(min.gapwidth))
+        stop("'min.gapwidth' must be a single integer")
+    min.gapwidth <- as.integer(min.gapwidth)
+    if (min.gapwidth < 0L)
+        stop("'min.gapwidth' must be non-negative")
+    if (!isTRUEorFALSE(with.revmap))
+        stop("'with.revmap' must be TRUE or FALSE")
+    if (with.revmap)
+        warning("'with.revmap' is not supported for DuckDBGRanges, ignoring")
+    if (!identical(with.inframe.attrib, FALSE))
+        stop("'with.inframe.attrib' is not supported for DuckDBGRanges")
+    if (!isTRUEorFALSE(ignore.strand))
+        stop("'ignore.strand' must be TRUE or FALSE")
+
+    if (length(x) == 0L) {
+        # Return empty DuckDBGRanges
+        return(x)
+    }
+
+    conn <- .reduce_conn(tblconn(x@frame), drop.empty.ranges = drop.empty.ranges,
+                         min.gapwidth = min.gapwidth, ignore.strand = ignore.strand)
 
     .build_DuckDBGRanges(conn, seqinfo(x))
 })
@@ -3444,7 +3500,7 @@ function(x, y, ignore.strand = FALSE)
         stop("'ignore.strand' must be TRUE or FALSE")
 
     # Union is simply: reduce(c(x, y), drop.empty.ranges=TRUE)
-    # We need to combine the two connections and then reduce
+    # The two lazy queries are combined and reduced, with no object built between
 
     frame_x <- x@frame
     frame_y <- y@frame
@@ -3465,44 +3521,10 @@ function(x, y, ignore.strand = FALSE)
     # Combine using union_all
     combined <- union_all(conn_x, conn_y)
 
-    # Compute width
-    width_mutate <- list(
-        width = call("+", call("-", as.name("end"), as.name("start")), 1L)
-    )
-    combined <- mutate(combined, !!!width_mutate)
-
-    # Add row_number as keycol
-    rownum_mutate <- list(row_number = call("row_number"))
-    combined <- mutate(combined, !!!rownum_mutate)
-
-    datacols <- expression(
-        seqnames = seqnames,
-        start = start,
-        end = end,
-        width = width,
-        strand = strand
-    )
-
-    keycols <- list(row_number = set_row_number(combined))
-
-    new_frame <- new2("DuckDBDataFrame",
-                      conn = combined,
-                      datacols = datacols,
-                      keycols = keycols,
-                      dimtbls = new.env(parent = emptyenv()),
-                      check = FALSE)
-
-    # Merge seqinfo
-    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
-
-    temp_gr <- new2("DuckDBGRanges",
-                    frame = new_frame,
-                    seqinfo = merged_seqinfo,
-                    elementMetadata = new("DFrame", nrows = nrow(new_frame)),
-                    check = FALSE)
-
-    # Reduce to merge overlapping ranges
-    reduce(temp_gr, drop.empty.ranges = TRUE, ignore.strand = ignore.strand)
+    # Reduce the ranges of both to merge the ones that overlap or touch, and build
+    # the result once
+    combined <- .reduce_conn(combined, drop.empty.ranges = TRUE, ignore.strand = ignore.strand)
+    .build_DuckDBGRanges(combined, merge(seqinfo(x), seqinfo(y)))
 })
 
 #' @export
@@ -3543,18 +3565,13 @@ function(x, y, ignore.strand = FALSE)
     # - Intersections from different y ranges can't overlap (bounded by non-overlapping y ranges)
     # - The only potential duplicates are exact coordinate matches, handled by distinct()
 
-    # First reduce both inputs, without their ranges of no width
-    x_reduced <- reduce(.drop_empty_ranges(x), ignore.strand = ignore.strand)
-    y_reduced <- reduce(.drop_empty_ranges(y), ignore.strand = ignore.strand)
+    if (length(x) == 0L)
+        return(x[integer(0)])  # Return empty
 
-    if (length(x_reduced) == 0L || length(y_reduced) == 0L) {
-        return(x_reduced[integer(0)])  # Return empty
-    }
-
-    frame_x <- x_reduced@frame
-    frame_y <- y_reduced@frame
-    conn_x <- tblconn(frame_x)
-    conn_y <- tblconn(frame_y)
+    # First reduce both inputs, without their ranges of no width, as lazy queries:
+    # each is used once below, and the only object built is the result
+    conn_x <- .reduce_conn(.drop_empty_conn(tblconn(x@frame)), ignore.strand = ignore.strand)
+    conn_y <- .reduce_conn(.drop_empty_conn(tblconn(y@frame)), ignore.strand = ignore.strand)
 
     # Rename columns for join
     x_rename <- list(
@@ -3595,6 +3612,10 @@ function(x, y, ignore.strand = FALSE)
     )
     joined <- mutate(joined, !!!intersect_mutate)
 
+    # GenomicRanges clips the result to the lengths of the sequences
+    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
+    joined <- .clip_conn(joined, seqlengths(merged_seqinfo))
+
     # Compute width
     width_mutate <- list(
         width = call("+", call("-", as.name("end"), as.name("start")), 1L)
@@ -3606,7 +3627,6 @@ function(x, y, ignore.strand = FALSE)
     result <- select(joined, !!!final_select)
     result <- distinct(result)
 
-    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
     .build_DuckDBGRanges(result, merged_seqinfo)
 })
 
@@ -3637,217 +3657,82 @@ function(x, y, ignore.strand = FALSE)
     if (!isTRUEorFALSE(ignore.strand))
         stop("'ignore.strand' must be TRUE or FALSE")
 
-    .clip_to_seqlengths(.setdiff_unclipped(x, y, ignore.strand))
-})
-
-# Clip ranges to [1, seqlength] for the seqlevels whose length is known, and
-# drop the ranges that fall wholly outside.
-#' @importFrom DuckDBDataFrame tblconn
-#' @importFrom dplyr copy_to filter left_join mutate select
-#' @importFrom Seqinfo seqlengths
-.clip_to_seqlengths <- function(x) {
     if (length(x) == 0L)
         return(x)
-    sl <- seqlengths(x)
-    bounds <- data.frame(seqnames = names(sl), `__bound_end__` = as.integer(sl),
-                         stringsAsFactors = FALSE, check.names = FALSE)
-    bounds <- copy_to(dbconn(x@frame), bounds,
-                      name = .tempTableName("bounds_"),
-                      temporary = TRUE, overwrite = TRUE)
-    conn <- select(tblconn(x@frame),
-                   !!!lapply(c("seqnames", "start", "end", "strand"), as.name))
-    conn <- left_join(conn, bounds, by = "seqnames")
-    conn <- mutate(conn, !!!list(
-        start = call("greatest", as.name("start"), 1L),
-        end = call("least", as.name("end"),
-                   call("coalesce", as.name("__bound_end__"), as.name("end")))))
-    conn <- filter(conn, !!!list(call("<=", as.name("start"), as.name("end"))))
-    conn <- mutate(conn, !!!list(
-        width = call("+", call("-", as.name("end"), as.name("start")), 1L)))
-    conn <- select(conn, !!!lapply(c("seqnames", "start", "end", "width", "strand"),
-                                   as.name))
-    .build_DuckDBGRanges(conn, seqinfo(x))
+
+    .build_DuckDBGRanges(.setdiff_conn(x, y, ignore.strand),
+                         merge(seqinfo(x), seqinfo(y)))
+})
+
+# The events of one source of a sweep over the ranges of a sequence and strand:
+# +1 where a range starts and -1 where it ends, one row for each, from ONE scan
+# of the source (a cross join with two rows gives both events). The ranges of no
+# width are left out. 'clip' is the SQL of a table of the sequence lengths
+# (seqnames, L): the ranges of the source are clipped to [1, L], and those that
+# fall wholly outside are dropped. Returns the SQL, with the column 'dx' or 'dy'
+# holding the change of the count of the source.
+#' @importFrom dbplyr sql_render
+#' @importFrom dplyr select
+.sweep_events <- function(conn, source = c("x", "y"), ignore.strand = FALSE,
+                          clip = FALSE) {
+    source <- match.arg(source)
+    sql <- as.character(sql_render(select(conn, !!!lapply(c("seqnames", "strand", "start", "end"),
+                                                           as.name))))
+    strand <- if (ignore.strand) "'*'" else "t.strand"
+    if (clip) {
+        lo <- 'GREATEST(t."start", 1)'
+        hi <- 'LEAST(t."end", COALESCE(b.L, t."end"))'
+        from <- sprintf("(%s) t LEFT JOIN bnd b ON t.seqnames = b.seqnames", sql)
+    } else {
+        lo <- 't."start"'
+        hi <- 't."end"'
+        from <- sprintf("(%s) t", sql)
+    }
+    delta <- if (source == "x") c("1 - 2 * k.k", "0") else c("0", "1 - 2 * k.k")
+    sprintf(paste0("SELECT t.seqnames AS seqnames, %s AS strand, ",
+                   "CASE k.k WHEN 0 THEN %s ELSE %s + 1 END AS bp, %s AS dx, %s AS dy ",
+                   "FROM %s CROSS JOIN (VALUES (0), (1)) k(k) WHERE %s <= %s"),
+            strand, lo, hi, delta[1L], delta[2L], from, lo, hi)
 }
 
-.setdiff_unclipped <-
-function(x, y, ignore.strand = FALSE)
-{
-    if (!isTRUEorFALSE(ignore.strand))
-        stop("'ignore.strand' must be TRUE or FALSE")
-
-    # setdiff algorithm using event-based approach:
-    # For each x range, we need to subtract ALL overlapping y ranges.
-    # The correct approach is:
-    # 1. For each x range, collect all overlapping y ranges
-    # 2. Sort y ranges by start within each x
-    # 3. Compute gaps: [x_start, first_y_start-1], [y_end+1, next_y_start-1], [last_y_end+1, x_end]
-    # 4. Clip these to x bounds
-
-    x_reduced <- reduce(.drop_empty_ranges(x), ignore.strand = ignore.strand)
-    y_reduced <- reduce(.drop_empty_ranges(y), ignore.strand = ignore.strand)
-
-    if (length(x_reduced) == 0L) {
-        return(x_reduced)
-    }
-
-    if (length(y_reduced) == 0L) {
-        return(x_reduced)
-    }
-
-    frame_x <- x_reduced@frame
-    frame_y <- y_reduced@frame
-    conn_x <- tblconn(frame_x)
-    conn_y <- tblconn(frame_y)
-
-    # Add unique IDs to x ranges
-    x_id_mutate <- list(x_id = call("row_number"))
-    conn_x <- mutate(conn_x, !!!x_id_mutate)
-
-    # Rename x columns
-    x_cols <- list(
-        x_start = as.name("start"),
-        x_end = as.name("end"),
-        x_strand = as.name("strand")
-    )
-    conn_x <- mutate(conn_x, !!!x_cols)
-    conn_x <- select(conn_x, !!!lapply(c("seqnames", "x_strand", "x_id", "x_start", "x_end"), as.name))
-
-    # Rename y columns
-    y_cols <- list(
-        y_start = as.name("start"),
-        y_end = as.name("end")
-    )
-    conn_y <- mutate(conn_y, !!!y_cols)
-    if (ignore.strand) {
-        conn_y <- select(conn_y, !!!lapply(c("seqnames", "y_start", "y_end"), as.name))
+# The lazy query of setdiff(x, y): the parts of the ranges of x that no range of
+# y covers, clipped to the lengths of the sequences that are known. It is a sweep
+# over the starts and ends of both: the count of x ranges and of y ranges that
+# cover each position, per sequence and strand, changes only at a start or an end,
+# and the result is the runs where x is covered and y is not. Each of x and y is
+# read once, and no step builds an object, so the whole is one query of three
+# levels where a join of every x range with every y range took O(n_x * n_y).
+#' @importFrom DBI dbQuoteString
+#' @importFrom DuckDBDataFrame dbconn tblconn
+#' @importFrom dplyr sql tbl
+#' @importFrom Seqinfo seqlengths
+.setdiff_conn <- function(x, y, ignore.strand = FALSE) {
+    con <- dbconn(x@frame)
+    lengths <- seqlengths(merge(seqinfo(x), seqinfo(y)))
+    known <- !is.na(lengths)
+    bounds <- if (any(known)) {
+        sprintf("SELECT * FROM (VALUES %s) v(seqnames, L)",
+                paste(sprintf("(%s, %d)", dbQuoteString(con, names(lengths)[known]),
+                              as.integer(lengths[known])), collapse = ", "))
     } else {
-        y_strand <- list(y_strand = as.name("strand"))
-        conn_y <- mutate(conn_y, !!!y_strand)
-        conn_y <- select(conn_y, !!!lapply(c("seqnames", "y_strand", "y_start", "y_end"), as.name))
+        "SELECT CAST(NULL AS VARCHAR) AS seqnames, CAST(NULL AS INTEGER) AS L WHERE false"
     }
-
-    # Left join x with y
-    if (ignore.strand) {
-        joined <- left_join(conn_x, conn_y, by = "seqnames")
-    } else {
-        joined <- left_join(conn_x, conn_y, by = c("seqnames", x_strand = "y_strand"))
-    }
-
-    # Identify overlaps: y overlaps x if y_start <= x_end AND y_end >= x_start
-    overlap_cond <- call("case_when",
-        call("~", call("is.na", as.name("y_start")), FALSE),
-        call("~", call("&",
-                       call("<=", as.name("y_start"), as.name("x_end")),
-                       call(">=", as.name("y_end"), as.name("x_start"))), TRUE),
-        call("~", TRUE, FALSE))
-    joined <- mutate(joined, has_overlap = !!overlap_cond)
-
-    # Part 1: X ranges with NO overlapping y at all - keep them as-is
-    # An x range has no overlap if ALL its joined rows have has_overlap = FALSE
-    # We identify these by grouping by x_id and checking if max(has_overlap) = 0
-    x_has_any_overlap <- group_by(joined, !!!lapply(c("seqnames", "x_strand", "x_id", "x_start", "x_end"), as.name))
-    # Use sum() on the boolean (TRUE=1, FALSE=0) to count overlaps
-    any_overlap_flag <- list(
-        overlap_count = call("sum", call("if_else", as.name("has_overlap"), 1L, 0L))
-    )
-    x_has_any_overlap <- summarize(x_has_any_overlap, !!!any_overlap_flag)
-    x_has_any_overlap <- ungroup(x_has_any_overlap)
-
-    # X ranges with no overlap at all (overlap_count = 0)
-    no_overlap <- filter(x_has_any_overlap, !!!list(call("==", as.name("overlap_count"), 0L)))
-    no_overlap <- mutate(no_overlap,
-                         start = !!as.name("x_start"),
-                         end = !!as.name("x_end"),
-                         strand = !!as.name("x_strand"))
-    no_overlap <- select(no_overlap, !!!lapply(c("seqnames", "start", "end", "strand"), as.name))
-
-    # Part 2: X ranges WITH at least one overlapping y - compute gaps
-    # Filter to keep only rows where y actually overlaps x
-    has_overlap <- filter(joined, !!!list(as.name("has_overlap")))
-
-    # Clip y ranges to x bounds for proper gap computation
-    clip_mutate <- list(
-        y_start_clipped = call("greatest", as.name("y_start"), as.name("x_start")),
-        y_end_clipped = call("least", as.name("y_end"), as.name("x_end"))
-    )
-    has_overlap <- mutate(has_overlap, !!!clip_mutate)
-
-    # For each x_id, we need to find gaps between the clipped y ranges
-    # Group by x_id and seqnames, order by y_start_clipped
-    has_overlap <- group_by(has_overlap, !!!lapply(c("seqnames", "x_strand", "x_id", "x_start", "x_end"), as.name))
-    has_overlap <- window_order(has_overlap, !!as.name("y_start_clipped"))
-
-    # Compute the previous y_end using lag, and running max of y_end
-    # We need cummax to handle nested y ranges
-    prev_mutate <- list(
-        cummax_y_end = call("cummax", as.name("y_end_clipped")),
-        y_row = call("row_number")
-    )
-    has_overlap <- mutate(has_overlap, !!!prev_mutate)
-
-    prev_end_mutate <- list(
-        prev_y_end = call("lag", as.name("cummax_y_end"))
-    )
-    has_overlap <- mutate(has_overlap, !!!prev_end_mutate)
-    has_overlap <- ungroup(has_overlap)
-
-    # Gap before first y: [x_start, min(y_start_clipped) - 1]
-    # We identify first y by y_row == 1
-    first_y <- filter(has_overlap, !!!list(call("==", as.name("y_row"), 1L)))
-    gap_before <- mutate(first_y,
-                         gap_start = !!as.name("x_start"),
-                         gap_end = !!call("-", as.name("y_start_clipped"), 1L))
-    gap_before <- filter(gap_before, !!!list(call("<=", as.name("gap_start"), as.name("gap_end"))))
-    gap_before <- mutate(gap_before,
-                         start = !!as.name("gap_start"),
-                         end = !!as.name("gap_end"),
-                         strand = !!as.name("x_strand"))
-    gap_before <- select(gap_before, !!!lapply(c("seqnames", "start", "end", "strand"), as.name))
-
-    # Gaps between consecutive y ranges: [prev_y_end + 1, y_start_clipped - 1]
-    # These occur when y_row > 1 and there's a gap
-    gaps_between <- filter(has_overlap, !!!list(call(">", as.name("y_row"), 1L)))
-    gaps_between <- mutate(gaps_between,
-                           gap_start = !!call("+", as.name("prev_y_end"), 1L),
-                           gap_end = !!call("-", as.name("y_start_clipped"), 1L))
-    gaps_between <- filter(gaps_between, !!!list(call("<=", as.name("gap_start"), as.name("gap_end"))))
-    gaps_between <- mutate(gaps_between,
-                           start = !!as.name("gap_start"),
-                           end = !!as.name("gap_end"),
-                           strand = !!as.name("x_strand"))
-    gaps_between <- select(gaps_between, !!!lapply(c("seqnames", "start", "end", "strand"), as.name))
-
-    # Gap after last y: [max(y_end_clipped) + 1, x_end]
-    # We need to find the last y for each x (max cummax_y_end per x_id)
-    last_y_info <- group_by(has_overlap, !!!lapply(c("seqnames", "x_strand", "x_id", "x_start", "x_end"), as.name))
-    max_y_end <- list(max_y_end = call("max", as.name("cummax_y_end")))
-    last_y_info <- summarize(last_y_info, !!!max_y_end)
-    last_y_info <- ungroup(last_y_info)
-
-    gap_after <- mutate(last_y_info,
-                        gap_start = !!call("+", as.name("max_y_end"), 1L),
-                        gap_end = !!as.name("x_end"))
-    gap_after <- filter(gap_after, !!!list(call("<=", as.name("gap_start"), as.name("gap_end"))))
-    gap_after <- mutate(gap_after,
-                        start = !!as.name("gap_start"),
-                        end = !!as.name("gap_end"),
-                        strand = !!as.name("x_strand"))
-    gap_after <- select(gap_after, !!!lapply(c("seqnames", "start", "end", "strand"), as.name))
-
-    # Combine all parts
-    result <- union_all(no_overlap, gap_before)
-    result <- union_all(result, gaps_between)
-    result <- union_all(result, gap_after)
-    result <- distinct(result)
-
-    # Compute width
-    width_mutate <- list(
-        width = call("+", call("-", as.name("end"), as.name("start")), 1L)
-    )
-    result <- mutate(result, !!!width_mutate)
-
-    merged_seqinfo <- merge(seqinfo(x), seqinfo(y))
-    .build_DuckDBGRanges(result, merged_seqinfo)
+    ex <- .sweep_events(tblconn(x@frame), "x", ignore.strand, clip = TRUE)
+    ey <- .sweep_events(tblconn(y@frame), "y", ignore.strand)
+    query <- sprintf(paste0(
+        'WITH bnd AS (%s), ev AS (%s UNION ALL %s), ',
+        'agg AS (SELECT seqnames, strand, bp, SUM(dx) AS dx, SUM(dy) AS dy, ',
+        'SUM(SUM(dx)) OVER w AS cx, SUM(SUM(dy)) OVER w AS cy ',
+        'FROM ev GROUP BY seqnames, strand, bp ',
+        'WINDOW w AS (PARTITION BY seqnames, strand ORDER BY bp)) ',
+        'SELECT seqnames, strand, bp AS "start", ',
+        'LEAD(bp) OVER (PARTITION BY seqnames, strand ORDER BY bp) - 1 AS "end", ',
+        'LEAD(bp) OVER (PARTITION BY seqnames, strand ORDER BY bp) - bp AS width ',
+        'FROM agg ',
+        'WHERE (cx > 0 AND cy = 0) <> (cx - dx > 0 AND cy - dy = 0) ',
+        'QUALIFY cx > 0 AND cy = 0'),
+        bounds, ex, ey)
+    tbl(con, sql(query))
 }
 
 #' @export
